@@ -47,12 +47,27 @@ All numbers from `v2` onward are measured on the exact same held-out bilingual c
 | **`Q8_0`** | `258` | `22.95B` | `14.5%` | `22.71 GiB` | `25.1%` | Dense skeleton: `token_embd`, `output` (`lm_head`), `Q/K/V/O` attention, leading dense `L00`, `shared_experts`, and routers |
 | **`F32`** | `765` | `0.27B` | `0.2%` | `1.00 GiB` | `1.1%` | RMS norms, `post_expert_norm`, `resid_scale`, and router bias (`ffn_exp_probs_b`) |
 
+> **Running on Consumer NVIDIA GPUs (`< 96 GB` VRAM):** The non-MoE skeleton is `23.71 GiB` and the `63` routed MoE layers (`blk.1..63`) are `1.0625 GiB` each (`66.94 GiB` total), so the GGUF splits cleanly across GPU VRAM + DDR4/DDR5 RAM via `-ncmoe` / `-cmoe` / `-ot`. See [Phase 9 — Consumer NVIDIA GPU Offload](./phase09_v4_1_longctx_and_gguf/README.md#7-running-on-consumer-nvidia-gpus--96-gb-vram-hybrid-gpu--system-ram) for exact tier tables and copy-paste `llama-server` commands (`48 GB`, `32 GB`, `24 GB`, `16 GB`, `12 GB`, and `8 GB` VRAM).
+
+---
+
+## Discarded Attempts
+
+The winning `v4.1` recipe emerged directly from systematically diagnosing and discarding six dead ends — starting from the original community baseline [**`qwerteleven11/Ergo-1.1T-DFD-37B-Unstitched`**](https://huggingface.co/qwerteleven11/Ergo-1.1T-DFD-37B-Unstitched):
+
+- **Data-Free Dense Distillation ([`qwerteleven11/Ergo-1.1T-DFD-37B-Unstitched`](https://huggingface.co/qwerteleven11/Ergo-1.1T-DFD-37B-Unstitched), [Phase 1](./phase01_v1_audit/README.md)):** Native BF16 LoRA stitching (`410k` tok) hit the exact same `7.76` CE floor as 4-bit, exposing four architectural bugs (`SiLU` vs `relu²`, missing `ErgoExpertNorm`, Gaussian-noise drift, and untransposed `8192×8192` `shared_experts`).
+- **Sequential Data-Guided Dense Distillation (`v2` / `v2.1`, [Phase 2](./phase02_v2_v2_1_dense/README.md)):** Fixing all four bugs dropped Step-0 CE from `16.59 → 5.84`, but dense MLPs collapsed in effective rank (`EffRank 2.4–4.1` vs `105.8` MoE) and stalled at `4.67` CE.
+- **Wider Dense (`64B–125B`), $\mu$P, Teacher-PCA Loss & From-Scratch Mini-MoEs ([Phase 3](./phase03_dense_vs_moe_scouts/README.md)):** Every from-scratch replacement stalled above `va_perp > 1.0`, proving direct weight inheritance with a frozen native Top-8 router is essential.
+- **Extreme BF16 Pruning (`v3 SlimMoE-48B`, `256×96`, [Phase 4](./phase04_v3_slim_moe_48b/README.md)):** Kept MoE structure (`3.88` CE after `1.23M` CE tokens), but cutting `97.7%` of routed FFN width to fit BF16 collapsed `GSM8K` to `2%`.
+- **REAP Expert Dropping, 2D Hybrids & Sub-4-Bit (`IQ2`/`IQ3`) ([Phase 5](./phase05_v4_slim_moe_158b_mxfp4/README.md)):** Dropping whole experts doubled/tripled MSE, and Ergo's `relu²` activation amplified sub-4-bit quantization noise `5–20×`; native 4-bit OCP `MXFP4` (`256×512`) dominated every alternative.
+- **Round-2 `experts.down_proj` + `lm_head` LoRA @ `512` ([Phase 6](./phase06_v4_kl_healing/README.md)):** Shared-basis `r=32` expert LoRA survived MXFP4 re-packing at `61%`, but yielded only `-0.0018` net CE gain (`lm_head = 0.0000`), confirming that long-context `2048` on-policy KL + thinking recovery was far higher leverage.
+
 ---
 
 ## Phase-by-Phase Roadmap
 
 1. **[Phase 1 — Auditing the Community Data-Free Dense Model (v1)](./phase01_v1_audit/README.md)**
-   Tests `qwerteleven11/Ergo-1.1T-DFD-37B-Unstitched` in native BF16. Confirms the $\sqrt{8}$ gain mismatch (`23.94 → 15.90`), introduces Chunked Cross-Entropy (`chunk=128`) to survive Ergo's 262k vocab, reproduces the `7.76` plateau after 100 steps, and uncovers the four architectural bugs in v1 (`relu²`, `ErgoExpertNorm`, sequential drift, and untransposed `shared_experts`).
+   Tests [`qwerteleven11/Ergo-1.1T-DFD-37B-Unstitched`](https://huggingface.co/qwerteleven11/Ergo-1.1T-DFD-37B-Unstitched) in native BF16. Confirms the $\sqrt{8}$ gain mismatch (`23.94 → 15.90`), introduces Chunked Cross-Entropy (`chunk=128`) to survive Ergo's 262k vocab, reproduces the `7.76` plateau after 100 steps, and uncovers the four architectural bugs in v1 (`relu²`, `ErgoExpertNorm`, sequential drift, and untransposed `shared_experts`).
 
 2. **[Phase 2 — Data-Guided Sequential Dense Distillation (v2 → v2.1)](./phase02_v2_v2_1_dense/README.md)**
    Builds a 196k-token multilingual calibration set and streams all 63 MoE shards one at a time. Catches Global NoPE on every 4th layer, fixes the square-matrix transpose bug that ruined `v2` (`16.59` → `5.84` at Step 0), exposes PyTorch ROCm `gfx1151`'s `F.rms_norm` backward bug (`gnorm = 2036`), and proves via surgical `L47` repair (`ΔCE = -0.0020`) that the `4.67` ceiling is a hard capacity limit of dense blocks.

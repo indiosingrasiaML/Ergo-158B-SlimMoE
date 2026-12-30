@@ -2,7 +2,7 @@
 
 ## Goal & Approach
 
-Before building a custom compression pipeline from scratch, the starting point was testing the existing community attempt (`qwerteleven11/Ergo-1.1T-DFD-37B-Unstitched`) natively in BF16 on a local workstation (an AMD Strix Halo APU with `99.74 GiB` / `107.09 GB` unified GPU memory).
+Before building a custom compression pipeline from scratch, the starting point was testing the existing community attempt ([`qwerteleven11/Ergo-1.1T-DFD-37B-Unstitched`](https://huggingface.co/qwerteleven11/Ergo-1.1T-DFD-37B-Unstitched)) natively in BF16 on a local workstation (an AMD Strix Halo APU with `99.74 GiB` / `107.09 GB` unified GPU memory).
 
 The original author had tried to distill Amazon's 1.1T MoE model into a single dense MLP per layer using Gaussian noise ("data-free distillation") and ran into a stubborn cross-entropy floor around `7.4–7.8` when stitching it back together in 4-bit. Phase 1 tested two straightforward hypotheses in full BF16:
 

@@ -47,7 +47,7 @@ Phase 9 executes six verified stages:
   - **`NIAH` (`2k / 4k / 8k` × `10% / 50% / 90%`):** **`9/9 PASS`** (`2k: 3/3`, `4k: 3/3`, `8k: 3/3`; exact 6-digit retrieval at `315 t/s` prefill @ `8192t`).
   - **`GSM8K-50` (`enable_thinking=False`, `max=384`):** **`36.0% (18/50)`** (`+10 pp` over `v4 ckpt_120` `26%`, `+34 pp` over `v3` `2%`, `mean = 172 tok`, `6.48 t/s`).
   - **`GSM8K-50` (`enable_thinking=True`, `max=1024`, `temp=0.6`):** **`34.0% (17/50)`** with **`88.0% (44/50)` clean `<ctrl2>` closure** (`mean_thought = 270.7 tok`, `mean_total = 432.0 tok`, `6.45 t/s`).
-  - *`llama-server` template note:* Amazon Ergo's `chat_template.jinja` uses `**{key: value}` unpacking on line 42, which `minja` rejects when `--jinja` is enabled; launch `llama-server` with `--no-jinja --chat-template chatml --special` when sending pre-formatted prompts, or replace line 42 with a `minja`-compatible template for `/v1/chat/completions`.
+  - *`llama-server` template note:* Amazon Ergo's upstream `chat_template.jinja` uses `**{key: value}` unpacking, `selectattr('id', 'defined')`, and `| unique`, which `llama.cpp`'s Jinja engine rejects when `--jinja` is active. The included `chat_template_minja.jinja` (100% character-identical to the official template across chat, thinking, and tools, verified with `test-chat-template --with-tools`) is injected directly into the GGUF's `tokenizer.chat_template` metadata (in-place at exact original byte length, `0` bytes shifted), enabling `--jinja` with automatic `reasoning_content` splitting (`<ctrl1>...<ctrl2>`) out of the box without `--chat-template-file`.
 
 ### 4. `Ergo-DSpark` (`F16-safe Q4_K_M`, `1.771 GiB`) Vulkan Fix & A/B Benchmark
 - **Root-Cause Diagnosis & Surgical Fix (`patches/ergo_dspark_vulkan_full_fix.diff`):**
@@ -76,6 +76,7 @@ Phase 9 executes six verified stages:
 - `merge_v4_ckpt120.py` — CPU streaming merger folding `heal_v4_kl2048_best` into a GGUF-ready HF folder with bit-exact MXFP4 experts.
 - `eval_v4_1_gguf_vulkan.py` — Native Vulkan GGUF parity (`512` + `2048`), `ARC-Challenge (100)`, `HellaSwag (100)`, `NIAH (2k/4k/8k)`, and dual-mode `GSM8K-50` benchmark harness.
 - `bench_ergo_dspark_ab.py` — Greedy parity gate and 4/5-configuration `Ergo-DSpark` Vulkan A/B benchmark script.
+- `chat_template_minja.jinja` — Drop-in `llama.cpp` Jinja equivalent of Amazon Ergo's official chat template (100% bit-exact parity across chat, reasoning, and tools; also embedded directly into the released GGUF's `tokenizer.chat_template` metadata so `--jinja` works out of the box).
 - `patches/01_ergo_dspark_layer_inp_taps.diff` — Clean 2-line hidden-state tap patch for `src/models/ergo.cpp`.
 - `patches/02_vulkan_prec_src1_f32_and_dspark_fix.diff` — Clean `ggml_prec_set_src(GGML_PREC_F32, 1)` Vulkan backend support + `src/models/dflash.cpp` `attn_output`/`ffn_down` F32 activation guard.
 - `patches/ergo_dspark_vulkan_full_fix.diff` — Combined standalone patch ready for `git apply`.
@@ -124,13 +125,54 @@ cmake --build /path/to/llama.cpp/build --config Release --target ggml-vulkan lla
 hf download neuralll/Ergo-DSpark-F16-safe-GGUF Ergo-DSpark-F16-safe-Q4_K_M.gguf --local-dir ergo-158b-slim-moe-v4.1-gold
 
 # Launch production server with optimal DSpark settings (10.97 t/s avg, 12.85 t/s thinking)
+# Note: if using a freshly converted GGUF without the embedded template, add --chat-template-file chat_template_minja.jinja
 /path/to/llama.cpp/build/bin/llama-server \
   -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
   -md ergo-158b-slim-moe-v4.1-gold/Ergo-DSpark-F16-safe-Q4_K_M.gguf \
   -ngl 99 -ngld 99 -fa on -c 4096 -b 2048 -ub 512 -np 1 \
-  --no-jinja --chat-template chatml --special \
+  --jinja \
   --spec-type draft-dspark --spec-draft-n-max 3 --spec-draft-n-min 1 --spec-draft-p-min 0.35
 
 # Or reproduce the full Step 3 + Step 4 A/B table
 python -u bench_ergo_dspark_ab.py --llama-cpp-dir /path/to/llama.cpp
 ```
+
+### 7. Running on Consumer NVIDIA GPUs (`< 96 GB` VRAM, Hybrid GPU + System RAM)
+
+Because the `90.65 GiB` GGUF splits cleanly into a **`23.71 GiB` non-MoE skeleton** (`9.57 GiB` attention + `8.37 GiB` shared experts + `2.13 GiB` `token_embd` + `2.13 GiB` `output` + `0.53 GiB` `blk.0` dense + `0.99 GiB` routers/norms) and **`66.94 GiB` of routed MoE experts** (`63` layers `blk.1..63` × `1.0625 GiB` each), machines with less than `96 GB` VRAM run it cleanly in hybrid GPU + DDR4/DDR5 RAM mode via `-ncmoe` / `-cmoe` / `-ot` (`8K` KV cache takes only `0.37 GiB` in `Q8_0` or `0.69 GiB` in `F16` thanks to `GQA=8` + `SWA=512` on `48/64` layers):
+
+| Typical NVIDIA Rig | System RAM | Offload Flags | GPU Weights + `8K` KV | CPU RAM Weights | Notes |
+|---|---:|---|---:|---:|---|
+| **`48 GB` VRAM** (`2× 3090/4090`, `RTX 6000 Ada`) | `>= 64 GB` | `-ngl 99 -ncmoe 45` | `44.58 GiB` (`F16` KV) | `46.75 GiB` | Full skeleton + `19` MoE layers (`blk.45..63`); use `-ncmoe 47` if adding `Ergo-DSpark` (`1.77 GiB`) |
+| **`32 GB` VRAM** (`RTX 5090`) | `>= 96 GB` | `-ngl 99 -ncmoe 58 -ot "token_embd\.weight=CPU"` | `28.32 GiB` (`Q8_0` KV) | `62.69 GiB` | Keeps attention + shared experts + `lm_head` + `6` MoE layers on GPU |
+| **`24 GB` VRAM** (`RTX 4090 / 3090`) | `>= 96 GB` | `-ngl 99 -cmoe -ot "token_embd\.weight=CPU"` | `21.95 GiB` (`Q8_0` KV) | `69.06 GiB` | **Required on 24 GB:** plain `-cmoe` OOMs (`23.71 GiB` skeleton). On Windows desktop, also add `-ot "blk\.([1-9]\|1[0-2])\.ffn_.*_shexp=CPU"` (`20.36 GiB`) |
+| **`16 GB` VRAM** (`RTX 5080 / 4080 / 4060 Ti 16G`) | `>= 96–128 GB` | `-ngl 99 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU"` | `13.58 GiB` (`Q8_0` KV) | `77.43 GiB` | All `64/64` attention layers + routers + `lm_head` stay on GPU |
+| **`12 GB` VRAM** (`RTX 5070 / 4070 / 3060 12G`) | `>= 128 GB` | `-ngl 46 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU"` | `9.83 GiB` (`Q8_0` KV) | `81.09 GiB` | `lm_head` + last `45` attention layers (`blk.19..63`) on GPU |
+| **`8 GB` VRAM** (`RTX 4060 / 3070`) | `>= 128 GB` | `-ngl 22 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU"` | `5.68 GiB` (`4K Q8_0`) | `85.05 GiB` | `lm_head` + last `21` attention layers (`blk.43..63`) on GPU |
+
+```bash
+# 48 GB VRAM (e.g., 2x RTX 3090/4090 or RTX 6000 Ada) + 64 GB RAM
+llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
+  -ngl 99 -ncmoe 45 -sm layer -fa on -c 8192 -b 2048 -ub 512 -np 1 -t 16 --jinja
+
+# 32 GB VRAM (RTX 5090) + 96 GB RAM
+llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
+  -ngl 99 -ncmoe 58 -ot "token_embd\.weight=CPU" \
+  -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 1024 -ub 512 -np 1 -t 16 --jinja
+
+# 24 GB VRAM (RTX 4090 / 3090) + 96-128 GB RAM
+llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
+  -ngl 99 -cmoe -ot "token_embd\.weight=CPU" \
+  -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 1024 -ub 256 -np 1 -t 16 --jinja
+
+# 16 GB VRAM (RTX 5080 / 4080 / 4060 Ti 16 GB) + 96-128 GB RAM
+llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
+  -ngl 99 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU" \
+  -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 512 -ub 256 -np 1 -t 16 --jinja
+
+# 12 GB VRAM (RTX 5070 / 4070 / 3060 12 GB) + 128 GB RAM
+llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
+  -ngl 46 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU" \
+  -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 512 -ub 256 -np 1 -t 16 --jinja
+```
+*(Set `-t` to the count of physical performance cores. On NVIDIA CUDA, the Vulkan `Q8_1` patch `02_vulkan_prec_src1_f32_and_dspark_fix.diff` is not needed for `Ergo-DSpark` — only `01_ergo_dspark_layer_inp_taps.diff` if the build does not yet expose `res->t_layer_inp` in `src/models/ergo.cpp`.)*
