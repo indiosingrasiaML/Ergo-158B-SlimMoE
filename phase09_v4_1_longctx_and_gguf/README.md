@@ -66,6 +66,21 @@ Phase 9 executes six verified stages:
 
 - **Per-Prompt Winner (`n-max=3, n-min=1, p-min=0.35`):** Python LRU+TTL **`10.81 t/s` (`1.66×`, `66.4%`, `256/256` bit-exact)**, Spanish technical prose **`9.70 t/s` (`1.48×`, `64.6%`)**, and `enable_thinking=True` math **`12.85 t/s` (`1.96×`, `80.7%`, `2.40` acc/step)** at only `+3.49 GiB` VRAM overhead (`91.87 GiB <= 96.5 GiB`, `0 NaN/Inf`).
 
+### 5. Bilingual `imatrix` Dense-Skeleton Requantization (`Q5_K_M` & `Q4_K_M`, Bit-Exact `MXFP4`)
+- **Why quantizing only the dense skeleton unlocks huge speedups:** Although the `126` routed `MXFP4` expert tensors take `73.8%` of file size (`66.94 GiB`), they only read `2.09 GiB/token` (`8.8%` of active decode bytes). The `22.71 GiB` `Q8_0` dense skeleton (`attention QKV+O`, `shared_experts`, `blk.0`, `lm_head`) accounts for **`91.2%` of decode memory traffic**.
+- **Bilingual `imatrix` (`112` chunks / `57.3k` tokens, `0%` canary overlap):** Computed via `llama-imatrix --process-output --no-ppl --parse-special` (with `-ncmoe 5 -ot "token_embd\.weight=CPU"` for VGM headroom) over a balanced EN + ES + Code + Chat + `<ctrl1>...<ctrl2>` corpus, then passed to `llama-quantize --imatrix ... --allow-requantize --tensor-type "exps=mxfp4"` so `llama-quant.cpp` copies all `126` `MXFP4` tensors verbatim bit-for-bit (`cur_type == new_type`) while keeping the embedded `minja` `tokenizer.chat_template` intact and preserving `65` sensitive tensors (`output.weight`, `blk.0.ffn_down`, `32 attn_qkv`, `31 ffn_down_shexp`) in `Q6_K`.
+- **Apples-to-Apples Vulkan Parity & `llama-bench` (`-ngl 99 -fa 1 -b 2048 -ub 512 -r 3`, build `4b5f9f20b`):**
+
+| Variant (`Ergo-158B-A27.5B-SlimMoE-v4.1`) | Size (`BPW`) | Skeleton *(no `embd`)* | `512` CE (`Δ vs Q8_0`) | `2048` CE (`code_tail`, `Δ`) | `GSM8K-50` (`no-think`) | `pp512` / `pp2048` | **`tg128`** | **`DSpark n=3` Avg / Think (`VRAM`)** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`MXFP4_MOE-Q8_0`** | `90.65 GiB` (`4.91`) | `23.71` *(`21.58`)* | **`3.1444`** (`0.0000`) | **`2.3081`** (`0.876`, `0.0000`) | **`36.0%` (`18/50`)** | **`339.5` / `326.4`** | `7.92 t/s` | *(pre-opt `10.97` / `12.85`, `91.87 GiB`)* |
+| *`MXFP4_MOE-Q6_K` (discarded)* | *`85.48 GiB` (`4.63`)* | *`18.53` (`16.89`)* | *`3.1465` (`+0.0021`)* | *`2.3097` (`+0.0016`)* | — | *`290.9` / `275.2`* | *`9.55 t/s`* | *slower & larger than `Q5_K_M`* |
+| **`MXFP4_MOE-Q5_K_M`** ★ | **`83.53 GiB`** (`4.53`) | **`16.59`** *(`15.22`)* | **`3.1472`** (`+0.0028`) | **`2.3090`** (`0.876`, **`+0.0009`**) | **`32.0%` (`16/50`)** | `320.9` / `304.5` | `10.67 t/s` (`1.35×`) | **`20.09` / `21.67 t/s`** (`69.7%` acc, `88.80 GiB`) |
+| **`MXFP4_MOE-Q4_K_M`** ★ | **`81.69 GiB`** (`4.43`) | **`14.75`** *(`13.62`)* | **`3.1479`** (`+0.0035`) | **`2.3102`** (`0.877`, **`+0.0021`**) | **`30.0%` (`15/50`)** | **`326.6` / `311.1`** | **`11.66 t/s`** (`1.47×`) | `19.64` / `21.59 t/s` (`65.2%` acc, `86.93 GiB`) |
+
+- **DSpark `n-max` Sweep & Further Vulkan Tuning:** Sweeping `n-max ∈ {3, 4, 5}` confirmed `n-max=3` as the sharp peak on both quantized targets (`Q5_K_M`: `20.09 t/s` at `p-min=0.35`, beating `n=4 16.74` and `n=5 16.12`; `Q4_K_M`: `19.64 t/s` beating `n=4 17.62` and `n=5 16.01`). See [Phase 10](../phase10_vulkan_optimization_and_dspark_sweep/README.md) for the complete bit-exact Vulkan Wave 1–2 kernel optimizations (`317/317` tests PASS, `0.0000` PPL delta) and 36-config `p-min` / `-ub 2048` sweep pushing **`Q5_K_M` to `21.64 t/s`** (`22.60 t/s` thinking, `p-min=0.40`), **`Q4_K_M` to `21.36 t/s`** (`p-min=0.40`), and **`Q8_0` to `17.74 t/s`** (`p-min=0.25`, `399.6 t/s` `pp2048`).
+- **Key Takeaway:** `Q5_K_M` wins overall with `Ergo-DSpark` (**`20.09 t/s` avg / `21.67 t/s` thinking**, `1.92×`, `0 NaN/Inf`, `GSM8K-50 32%`) due to higher draft acceptance (`69.7%` vs `65.2%`), while `Q4_K_M` leads in standalone throughput (**`11.66 t/s`, `+47.2%` vs `Q8_0`**, `GSM8K-50 30%`) and fits the **entire attention stack + all 63 shared experts + `lm_head` inside `16 GB` VRAM**.
+
 ## Files in This Folder
 
 - `ergo_v4_modules.py` — Full HIP-accelerated `v4` runtime module.
@@ -137,42 +152,66 @@ hf download neuralll/Ergo-DSpark-F16-safe-GGUF Ergo-DSpark-F16-safe-Q4_K_M.gguf 
 python -u bench_ergo_dspark_ab.py --llama-cpp-dir /path/to/llama.cpp
 ```
 
-### 7. Running on Consumer NVIDIA GPUs (`< 96 GB` VRAM, Hybrid GPU + System RAM)
+### 7. Compute Bilingual `imatrix` & Quantize `Q5_K_M` / `Q4_K_M` (Bit-Exact `MXFP4`)
+```bash
+# Compute 112-chunk bilingual imatrix over a clean EN/ES/Code/Chat/Thinking calibration file (0% canary overlap)
+/path/to/llama.cpp/build/bin/llama-imatrix \
+  -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
+  -f imatrix_bilingual_calib.txt -o ergo_v4_1_imatrix_bilingual.gguf \
+  -ngl 99 -ncmoe 5 -ot "token_embd\.weight=CPU" -fa on \
+  -c 512 -b 512 -ub 512 --chunks 112 -ofreq 25 --process-output --no-ppl --parse-special
 
-Because the `90.65 GiB` GGUF splits cleanly into a **`23.71 GiB` non-MoE skeleton** (`9.57 GiB` attention + `8.37 GiB` shared experts + `2.13 GiB` `token_embd` + `2.13 GiB` `output` + `0.53 GiB` `blk.0` dense + `0.99 GiB` routers/norms) and **`66.94 GiB` of routed MoE experts** (`63` layers `blk.1..63` × `1.0625 GiB` each), machines with less than `96 GB` VRAM run it cleanly in hybrid GPU + DDR4/DDR5 RAM mode via `-ncmoe` / `-cmoe` / `-ot` (`8K` KV cache takes only `0.37 GiB` in `Q8_0` or `0.69 GiB` in `F16` thanks to `GQA=8` + `SWA=512` on `48/64` layers):
+# Quantize ONLY the dense skeleton while copying all 126 MXFP4 routed expert tensors bit-for-bit
+/path/to/llama.cpp/build/bin/llama-quantize \
+  --imatrix ergo_v4_1_imatrix_bilingual.gguf --allow-requantize --tensor-type "exps=mxfp4" \
+  Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
+  Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q5_K_M.gguf Q5_K_M
 
-| Typical NVIDIA Rig | System RAM | Offload Flags | GPU Weights + `8K` KV | CPU RAM Weights | Notes |
-|---|---:|---|---:|---:|---|
-| **`48 GB` VRAM** (`2× 3090/4090`, `RTX 6000 Ada`) | `>= 64 GB` | `-ngl 99 -ncmoe 45` | `44.58 GiB` (`F16` KV) | `46.75 GiB` | Full skeleton + `19` MoE layers (`blk.45..63`); use `-ncmoe 47` if adding `Ergo-DSpark` (`1.77 GiB`) |
-| **`32 GB` VRAM** (`RTX 5090`) | `>= 96 GB` | `-ngl 99 -ncmoe 58 -ot "token_embd\.weight=CPU"` | `28.32 GiB` (`Q8_0` KV) | `62.69 GiB` | Keeps attention + shared experts + `lm_head` + `6` MoE layers on GPU |
-| **`24 GB` VRAM** (`RTX 4090 / 3090`) | `>= 96 GB` | `-ngl 99 -cmoe -ot "token_embd\.weight=CPU"` | `21.95 GiB` (`Q8_0` KV) | `69.06 GiB` | **Required on 24 GB:** plain `-cmoe` OOMs (`23.71 GiB` skeleton). On Windows desktop, also add `-ot "blk\.([1-9]\|1[0-2])\.ffn_.*_shexp=CPU"` (`20.36 GiB`) |
-| **`16 GB` VRAM** (`RTX 5080 / 4080 / 4060 Ti 16G`) | `>= 96–128 GB` | `-ngl 99 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU"` | `13.58 GiB` (`Q8_0` KV) | `77.43 GiB` | All `64/64` attention layers + routers + `lm_head` stay on GPU |
-| **`12 GB` VRAM** (`RTX 5070 / 4070 / 3060 12G`) | `>= 128 GB` | `-ngl 46 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU"` | `9.83 GiB` (`Q8_0` KV) | `81.09 GiB` | `lm_head` + last `45` attention layers (`blk.19..63`) on GPU |
-| **`8 GB` VRAM** (`RTX 4060 / 3070`) | `>= 128 GB` | `-ngl 22 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU"` | `5.68 GiB` (`4K Q8_0`) | `85.05 GiB` | `lm_head` + last `21` attention layers (`blk.43..63`) on GPU |
+/path/to/llama.cpp/build/bin/llama-quantize \
+  --imatrix ergo_v4_1_imatrix_bilingual.gguf --allow-requantize --tensor-type "exps=mxfp4" \
+  Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
+  Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q4_K_M.gguf Q4_K_M
+```
+
+### 8. Running on Consumer NVIDIA GPUs (`< 96 GB` VRAM, Hybrid GPU + System RAM)
+
+For `< 96 GB` NVIDIA GPUs, `Q5_K_M` (`16.59 GiB` non-MoE skeleton) and `Q4_K_M` (`14.75 GiB` skeleton / `13.62 GiB` without `token_embd`) dramatically improve hybrid offload over `Q8_0` (`23.71 GiB` skeleton) while keeping all `63` routed MoE layers (`blk.1..63` × `1.0625 GiB` = `66.94 GiB`) bit-exact in `MXFP4` (`8K` KV cache is only `0.37 GiB` in `Q8_0` or `0.69 GiB` in `F16` thanks to `GQA=8` + `SWA=512` on `48/64` layers):
+
+| Typical NVIDIA Rig | Recommended GGUF | System RAM | Offload Flags | GPU Weights + `8K` KV | CPU RAM Weights | Notes |
+|---|---|---:|---|---:|---:|---|
+| **`48 GB` VRAM** (`2× 3090/4090`, `RTX 6000 Ada`) | `Q5_K_M` *(or `Q4_K_M`)* | **`>= 64 GB`** | `-ngl 99 -ncmoe 39` *(`-ncmoe 37`)* | `43.83 GiB` (`F16` KV) | `40.38 GiB` | Full skeleton + `25` MoE layers (`27` in `Q4_K_M`); bump `-ncmoe` by `+2` if adding `Ergo-DSpark` (`1.77 GiB`) |
+| **`32 GB` VRAM** (`RTX 5090`) | `Q5_K_M` *(or `Q4_K_M`)* | **`>= 64 GB`** | `-ngl 99 -ncmoe 52` *(`-ncmoe 50`)* | `29.70 GiB` (`Q8_0` KV) | `54.19 GiB` | Full skeleton + `12` MoE layers (`14` in `Q4_K_M`); fits inside `64 GB` RAM |
+| **`24 GB` VRAM** (`RTX 4090 / 3090`) | `Q5_K_M` *(or `Q4_K_M`)* | `>= 96 GB` *(or `64 GB` + NVMe)* | `-ngl 99 -ncmoe 59` *(`-ncmoe 57`)* | `22.26 GiB` (`Q8_0` KV) | `61.62 GiB` | Full skeleton + `5` MoE layers (`7` in `Q4_K_M`), zero `-ot` needed (use `-ncmoe 60`/`58` on Windows desktop) |
+| **`16 GB` VRAM** (`RTX 5080 / 4080 / 4060 Ti 16G`) | **`Q4_K_M`** | `>= 96 GB` | `-ngl 99 -cmoe -ot "token_embd\.weight=CPU"` | **`13.99 GiB`** (`Q8_0` KV) | `68.06 GiB` | **All `64/64` attention + all `63/63` shared experts + `lm_head` stay on GPU** |
+| **`12 GB` VRAM** (`RTX 5070 / 4070 / 3060 12G`) | **`Q4_K_M`** *(or `Q5_K_M`)* | `>= 96–128 GB` | `-ngl 99 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU"` | **`9.05 GiB`** (`Q8_0` KV) | `72.99 GiB` | **All `64/64` attention + `blk.0` dense + routers + `lm_head` on GPU** (`9.90 GiB` in `Q5_K_M`) |
+| **`8 GB` VRAM** (`RTX 4060 / 3070`) | **`Q4_K_M`** | `>= 96–128 GB` | `-ngl 36 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU"` | `5.43 GiB` (`4K Q8_0`) | `76.38 GiB` | `lm_head` + last `35` attention layers (`blk.29..63`) on GPU |
 
 ```bash
-# 48 GB VRAM (e.g., 2x RTX 3090/4090 or RTX 6000 Ada) + 64 GB RAM
-llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
-  -ngl 99 -ncmoe 45 -sm layer -fa on -c 8192 -b 2048 -ub 512 -np 1 -t 16 --jinja
+# 48 GB VRAM (e.g., 2x RTX 3090/4090 or RTX 6000 Ada) + 64 GB RAM (Q5_K_M, 25 MoE layers on GPU)
+llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q5_K_M.gguf \
+  -ngl 99 -ncmoe 39 -sm layer -fa on -c 8192 -b 2048 -ub 512 -np 1 -t 16 --jinja
 
-# 32 GB VRAM (RTX 5090) + 96 GB RAM
-llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
-  -ngl 99 -ncmoe 58 -ot "token_embd\.weight=CPU" \
-  -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 1024 -ub 512 -np 1 -t 16 --jinja
+# 32 GB VRAM (RTX 5090) + 64 GB RAM (Q5_K_M, 12 MoE layers on GPU)
+llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q5_K_M.gguf \
+  -ngl 99 -ncmoe 52 -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 1024 -ub 512 -np 1 -t 16 --jinja
 
-# 24 GB VRAM (RTX 4090 / 3090) + 96-128 GB RAM
-llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
+# 24 GB VRAM (RTX 4090 / 3090) + 64-96 GB RAM (Q5_K_M, full skeleton + 5 MoE layers on GPU)
+llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q5_K_M.gguf \
+  -ngl 99 -ncmoe 59 -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 1024 -ub 256 -np 1 -t 16 --jinja
+
+# 16 GB VRAM (RTX 5080 / 4080 / 4060 Ti 16 GB) + 96 GB RAM (Q4_K_M, all attention + all shared experts + lm_head on GPU)
+llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q4_K_M.gguf \
   -ngl 99 -cmoe -ot "token_embd\.weight=CPU" \
-  -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 1024 -ub 256 -np 1 -t 16 --jinja
+  -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 512 -ub 256 -np 1 -t 16 --jinja
 
-# 16 GB VRAM (RTX 5080 / 4080 / 4060 Ti 16 GB) + 96-128 GB RAM
-llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
+# 12 GB VRAM (RTX 5070 / 4070 / 3060 12 GB) + 96-128 GB RAM (Q4_K_M, all 64 attention layers + lm_head on GPU)
+llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q4_K_M.gguf \
   -ngl 99 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU" \
   -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 512 -ub 256 -np 1 -t 16 --jinja
-
-# 12 GB VRAM (RTX 5070 / 4070 / 3060 12 GB) + 128 GB RAM
-llama-server -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf \
-  -ngl 46 -cmoe -ot "token_embd\.weight=CPU" -ot "\.ffn_.*_shexp=CPU" \
-  -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 512 -ub 256 -np 1 -t 16 --jinja
 ```
-*(Set `-t` to the count of physical performance cores. On NVIDIA CUDA, the Vulkan `Q8_1` patch `02_vulkan_prec_src1_f32_and_dspark_fix.diff` is not needed for `Ergo-DSpark` — only `01_ergo_dspark_layer_inp_taps.diff` if the build does not yet expose `res->t_layer_inp` in `src/models/ergo.cpp`.)*
+*(If using `Q8_0` on `24 GB`, pass `-ngl 99 -cmoe -ot "token_embd\.weight=CPU"` since `Q8_0`'s skeleton is `23.71 GiB`. Set `-t` to the count of physical performance cores. On NVIDIA CUDA, the Vulkan `Q8_1` patch `02_vulkan_prec_src1_f32_and_dspark_fix.diff` is not needed for `Ergo-DSpark` — only `01_ergo_dspark_layer_inp_taps.diff` if the build does not yet expose `res->t_layer_inp` in `src/models/ergo.cpp`.)*
+
+#### NVMe Disk Offload (`mmap`) on `32–64 GB` System RAM
+Each routed MXFP4 expert is a contiguous `4.25 MiB` (`2.125 MiB` `up` + `2.125 MiB` `down`), and only `Top-8 × 63 = 2.09 GiB` of expert weights are read per generated token. Keeping `llama.cpp`'s default **`-lm mmap`** (never `--no-mmap` or `-lm mlock`) lets the OS page cache keep hot experts in RAM and stream cold experts **read-only** from a Gen4/Gen5 NVMe SSD with zero write wear:
+- **`24–32 GB` VRAM + `64 GB` RAM:** `~50–55 GiB` of CPU experts stay resident in OS page cache (`~80–95%` Zipf hit rate), leaving only `~0.1–0.4 GiB/tok` of NVMe reads (use the standard `24 GB` / `32 GB` command above with `-lm mmap`).
+- **`24 GB` VRAM + `32 GB` RAM:** Functional on fast Gen4/Gen5 NVMe (`~1.0–1.2 GiB/tok` decode reads); lower batch size to **`-b 256 -ub 128`** so prefill does not thrash all `256` experts (`66.9 GiB`) simultaneously. Linux typically handles `> 60 GiB` `mmap` page-cache streaming more smoothly than Windows.
