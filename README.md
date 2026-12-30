@@ -24,10 +24,28 @@ All numbers from `v2` onward are measured on the exact same held-out bilingual c
 | **v4 `SlimMoE-158B`** *(Step 0)* | MoE **`256×512` MXFP4** + INT8 (`89.3 GiB`) | **`5.3×` wider** in native 4-bit MXFP4 (`0` loss on `up_proj`) + piggyback 1M Top-64 logits capture (`4h 48m`, `0` grad) | `4.3392` (`4.32 / 4.36`) | `76.7` | `+2.17` | — |
 | **v4 + KL Scout** *(30 steps)* | MoE `256×512` MXFP4 + `CpuEmbed` | **Top-64 Exact-Tail Forward-KL** (`0.85·KL + 0.15·CE`) on just **`15.4k` tok** (`49m`) — beats `v3` with `80×` less data | `3.4660` (`3.47 / 3.46`) | `32.0` | `+1.29` | — |
 | **v4 + Full KL** *(`ckpt_120`, 120 steps)* | MoE `256×512` MXFP4 (`89.9 GiB` GGUF) | `245.8k` tok KL (`9h 16m`), LoRA `r=16/a=32` + `post_expert_norm` + separate-clip `router` (`peak 92.89 GiB`, `ES-EN +0.0130`) | `3.1752` (`3.1687 / 3.1817`) | `23.93` | `+1.0020` | **`42% / 55% / 26%`** *(non-thinking)* |
-| **v4 + Thinking-Heal** *(`ckpt_50`, 50 steps)* | MoE `256×512` MXFP4 (`peak 94.06 GiB`) | Resumes `ckpt_120`: `50` steps `3 KL + 1 SFT <= 1024` (`w_sft=0.40`, `72% EN / 28% ES`, frozen router, `4h 35m`, **`ES-EN +0.0082`**) | **`3.1646`** (`3.1605 / 3.1687`) | **`23.68`** | **`+0.9914`** | **5/6 gates PASS:** adaptive `<ctrl2>` closure **`3/6` in `<=420` tok** (`2/3` GSM8K-test, `think_div 0.861`, `dual_div 0.96`) |
-| **Teacher `Ergo 1.1T`** *(Reference)* | MoE `256×4096` MXFP4 (`626 GB`) | Full untouched original teacher (`256` Top-8 experts, `64` layers) | **`2.1732`** (`2.1113 / 2.2390`) | **`8.79`** | `0.0000` | *1.1T Reference* |
+| **v4 + Thinking-Heal** *(`ckpt_50`, 50 steps)* | MoE `256×512` MXFP4 (`peak 94.06 GiB`) | Resumes `ckpt_120`: `50` steps `3 KL + 1 SFT <= 1024` (`w_sft=0.40`, `72% EN / 28% ES`, frozen router, `4h 35m`, **`ES-EN +0.0082`**) | `3.1646` (`3.1605 / 3.1687`) | `23.68` | `+0.9914` | **5/6 gates PASS:** adaptive `<ctrl2>` closure `3/6` in `<=420` tok (`think_div 0.861`, `dual_div 0.96`) |
+| **v4.1 Gold (`KL@2048` + GGUF Vulkan + DSpark)** | MoE **`256×512` MXFP4 + `Q8_0` GGUF (`90.65 GiB`)** | **`128` steps `3+1` KL@2048** (`849k` on-policy tok w/ `25%` bilingual thinking, `12×` HIP, `7h 02m`) → zero-loss CPU merge & GGUF (`Δ=-0.0004` vs PT) + **`Ergo-DSpark` `n-max=3`** (**`10.97 t/s`** avg, **`12.85 t/s`** thinking, `pp2048 332.5 t/s`) | **`3.1444`** (`3.1402 / 3.1486`; **`2048: 2.3081`**) | **`23.21`** (`2048: 10.06`) | **`+0.9712`** (`2048: +0.9216`) | **`ARC-C 42%` / `HS 52%` / `GSM8K 36%`** (`no-think`) & **`34%` + `88%` `<ctrl2>` closure** (`thinking=True`) / **`NIAH 9/9`** (`2k/4k/8k`) |
+| **Teacher `Ergo 1.1T`** *(Reference)* | MoE `256×4096` MXFP4 (`626 GB`) | Full untouched original teacher (`256` Top-8 experts, `64` layers) | **`2.1732`** (`2.1113 / 2.2390`; **`2048: 1.3865`**) | **`8.79`** (`2048: 4.00`) | `0.0000` | *1.1T Reference* |
 
 *\*`v1` was evaluated on 64 `fineweb-edu` sequences; all rows from `v2` onward use the exact same 16-block bilingual canary.*
+
+---
+
+## GGUF Files & Quantization Breakdown
+
+| File | Role | GGUF Arch | Params (Total / Active) | Quantization Mix | Avg BPW | Size | Notes |
+|---|---|---|---:|---|---:|---:|---|
+| `Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf` | Target model | `ergo` (`LLM_ARCH_ERGO`) | `158.51B` / `~27.5B` | `MXFP4` (`85.4%` routed MoE) + `Q8_0` (`14.5%` attn/shared/L0/embd/head) + `F32` (`0.2%` norms/gates) | `4.91` | `90.65 GiB` (`97.34 GB`) | Zero-loss export (`ΔCE = -0.0004` vs PyTorch HIP); `6.47 t/s` standalone, `332.5 t/s` `pp2048` |
+| `Ergo-DSpark-F16-safe-Q4_K_M.gguf` *(upstream)* | Speculative drafter | `dflash` (DSpark) | `3.24B` | `Q4_K_M` (`34 Q4_K`, `4 Q6_K`, `24 F32`, `0 BF16`) | `4.68` | `1.77 GiB` (`1.90 GB`) | Power-of-2 rescaled `attn_v/o`; `10.97 t/s` avg (`1.68×`) / `12.85 t/s` (`1.96×`) thinking at `n-max=3, p-min=0.35` (`91.87 GiB` total VRAM) |
+
+**Exact tensor breakdown of `Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q8_0.gguf` (`1,149` tensors, `file_type = 7`):**
+
+| GGML Type | Tensors | Parameters | % Params | Size | % File | Components |
+|---|---:|---:|---:|---:|---:|---|
+| **`MXFP4`** | `126` | `135.29B` | `85.4%` | `66.94 GiB` | `73.8%` | All routed MoE experts (`63` `ffn_up_exps` + `63` `ffn_down_exps`, native OCP 4-bit MXFP4 with zero re-quantization) |
+| **`Q8_0`** | `258` | `22.95B` | `14.5%` | `22.71 GiB` | `25.1%` | Dense skeleton: `token_embd`, `output` (`lm_head`), `Q/K/V/O` attention, leading dense `L00`, `shared_experts`, and routers |
+| **`F32`** | `765` | `0.27B` | `0.2%` | `1.00 GiB` | `1.1%` | RMS norms, `post_expert_norm`, `resid_scale`, and router bias (`ffn_exp_probs_b`) |
 
 ---
 
@@ -57,8 +75,8 @@ All numbers from `v2` onward are measured on the exact same held-out bilingual c
 8. **[Phase 8 — PyTorch Profiling & Native RDNA 3.5 (`gfx1151`) HIP Kernels (`12×` Speedup)](./phase08_rocm_hip_optimization/README.md)**
    Profiles a real 64-layer training step, fixes `ErgoMxfp4Experts`'s `O(E×N×H)` autograd blowup and `transformers`'s off-by-one SDPA mask bug at `T=512` (`3.1×–3.7×` in pure PyTorch), and adds a zero-Torch-ABI native RDNA 3.5 HIP extension (`hip_ext/`). Total training throughput jumps **`11.8×–12.3×`** (`200.9 s → 16.3 s` per `B4×512` step, **`>120 tok/s` on a 158.5B MoE**), verified by Gate 1 `float64` backward parity (`cos64 = 0.999997–1.000000`, `0.0e+00` frozen drift).
 
-9. **[Phase 9 — Long-Context `2048` On-Policy KL Healing (`v4.1 Gold`) & Zero-Loss GGUF Export](./phase09_v4_1_longctx_and_gguf/README.md)**
-   Uses the `12×` HIP stack to diagnose real 2048-token behavior (`long_canary_2048.pt`: `2.488 → 2.274 → 2.274 → 2.294`, smooth SWA→NoPE transition at `512`), builds a `512 × 2048` bilingual corpus with 25% zero-truncation single-turn thinking traces, launches single-pass `1.1T` `256×4096` HIP logits extraction @ `2048` (`RelMSE = 1.37e-7` verified in smoke test), and prepares unified on-policy KL@2048 healing (`heal_v4_kl_2048.py`) + CPU streaming merge (`merge_v4_ckpt120.py`) for zero-loss `Q8_0 + MXFP4` GGUF conversion (`~89.9 GiB`).
+9. **[Phase 9 — Long-Context `2048` On-Policy KL Healing (`v4.1 Gold`), Zero-Loss GGUF Export & `Ergo-DSpark` Vulkan](./phase09_v4_1_longctx_and_gguf/README.md)**
+   Extracts `512 × 2048` (`848,978` valid tokens, `25%` zero-truncation bilingual thinking) `1.1T` Top-64 logits in `3h 23m`, runs `128` steps of stratified `3+1` KL@2048 healing (`7h 02m`, `512 CE: 3.1678 → 3.1448`, `2048 CE: 2.3320 → 2.3073`), merges on CPU and exports a zero-loss `90.65 GiB` `Q8_0 + MXFP4` GGUF (`Δ = -0.0004` vs PyTorch). Native Vulkan benchmarks confirm `pp2048 = 332.5 t/s` (`+24.7%` from `#40` fused post-norm combine), `tg128 = 6.47 t/s`, **`NIAH 9/9` (`2k/4k/8k`)**, `ARC-C 42%`, `HellaSwag 52%`, and **`GSM8K-50 36%` (`no-think`) / `34%` with `88%` `<ctrl2>` closure (`thinking=True`)**. Includes the clean `.diff` patches fixing `Ergo-DSpark` in Vulkan (`0% → 70–87%` acceptance), pushing local decode to **`10.97 t/s` (`1.68×`)** average and **`12.85 t/s` (`1.96×`)** in thinking mode at `91.87 GiB` peak VRAM.
 
 ---
 
