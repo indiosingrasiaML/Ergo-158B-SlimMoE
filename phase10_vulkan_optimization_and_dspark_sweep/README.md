@@ -82,8 +82,28 @@ Phase 10 eliminates every one of these bottlenecks in two verified, **100% bit-e
 | `n6_p035` / `n7_p035` (`p_min=0.35`) | `13.99` / `11.73` | `15.24` / `15.44` | `17.64` / `16.09` |
 | `n7_p035_adapt` (`--spec-draft-adaptive`) | `14.41` \| `217.6 ms` \| `2.12` | `17.56` \| `182.2 ms` \| `2.19` | `19.39` \| `173.7 ms` \| `2.35` |
 
-- **Pareto Winner (`Q5_K_M`, `n_max=3, p_min=0.40`):** **`21.64 t/s`** average (`21.39` Python / `21.01` Spanish / **`22.60 t/s` Math Thinking**, `88.80 GiB` VRAM, **`3.31×`** over Phase 9 baseline `6.54 t/s`), beating both `Q8_0` (`17.74 t/s`, `+22%` and `-5.1 GiB` VRAM) and `Q4_K_M` (`21.36 t/s`, because `Q5_K_M` preserves `98%` of `Q8_0`'s draft alignment: `2.15` vs `1.99` tok/step).
+- **Pareto Winner (`Q5_K_M`, `n_max=3, p_min=0.40`, Wave 1+2):** **`21.64 t/s`** average (`21.39` Python / `21.01` Spanish / `22.60 t/s` Math Thinking, `88.80 GiB` VRAM, `3.31×` over Phase 9 baseline `6.54 t/s`), beating both `Q8_0` (`17.74 t/s`, `+22%` and `-5.1 GiB` VRAM) and `Q4_K_M` (`21.36 t/s`, because `Q5_K_M` preserves `98%` of `Q8_0`'s draft alignment: `2.15` vs `1.99` tok/step).
 - **Zero-Loss Reference (`Q8_0`, `n_max=3, p_min=0.25`):** **`17.74 t/s`** (`+61.7%` over Phase 9's initial `10.97 t/s`, **`2.71×`** over `6.54 t/s` baseline, `19.30` Python / `16.15` Spanish / `18.04` Math, `93.89 GiB` VRAM, `399.6 t/s` `pp2048`).
+
+### 4. Follow-Up Patch 03 — Windows AMDVLK `rm_int_n` (`n = 5..8`) + Lossless `block`/`keyed` Sampling for `draft-dspark`
+
+Profiling `pp5..pp8` on Windows AMDVLK (`eAmdProprietary`) revealed that the `+42 to +61 ms` jump from `pp4 → pp5` was **not** `4 + 1` chunking, but rather `rm_int_n` in `ggml-vulkan.cpp` jumping from `NUM_ROWS = 1` (`n ≤ 4`) to static `NUM_ROWS = 4` (`n = 5..8`), causing `2×` VGPR spilling on `Q5_K`/`Q8_0` dense layers. Patch `03` (`patches/03_ergo_vulkan_amdvlk_rm_int_n_and_dspark_block_sampling.diff`) fixes two things cleanly:
+1. **Windows AMDVLK `rm_int_n` (`ggml-vulkan.cpp`):** uses `1` row at `n = 5, 8` and `2` rows at `n = 6, 7` on `eAmdProprietary` RDNA3 (leaving Linux RADV at `4`, overridable via `GGML_VK_MMVQ_N58_ROWS`), lifting `Ergo` `pp5..pp8` by **`+22%` to `+59.5%`**:
+   - **`Q5_K_M`:** `pp5` `182.0 → 134.3 ms (+35.5%)`, `pp6` `189.9 → 136.5 ms (+39.2%)`, `pp7` `203.4 → 144.5 ms (+40.7%)`, `pp8` `225.2 → 169.2 ms (+33.1%)`.
+   - **`Q8_0`:** `pp5` `201.6 → 164.7 ms (+22.4%)`, `pp6` `208.4 → 166.1 ms (+25.5%)`, `pp7` `211.0 → 171.1 ms (+23.3%)`, **`pp8` `296.0 → 185.5 ms (+59.5%)`**.
+   - **`Q4_K_M`:** `pp5` `154.9 → 126.0 ms (+22.9%)`, `pp7` `202.8 → 156.8 ms (+29.3%)` (`pp6` unchanged at `169.2 ms` due to `Q4_K`-specific VGPR pressure).
+2. **Lossless `--spec-draft-sampling block` & `keyed` for `draft-dspark` (`common/speculative.cpp`):** raises `is_dspark` GPU backend sampler `top_k` from `10 → 32` and reads `llama_get_sampled_logits_ith` / `llama_get_sampled_candidates_ith` (with CPU top-32 fallback) to feed `common_speculative_sample_proposal` → `dp.proposals` (`common_sampler_verify_block`) and keyed Gumbel sampling when `temp > 0` (`temp = 0` untouched, `3/3` bit-exact parity).
+
+#### Verified Post-Patch 03 `Ergo-DSpark` Results (`Q5_K_M` & `Q8_0`, `3 × 256` tok, `0` NaN/errors)
+
+| Quant / Config | Sampling | `avg tg` (`t/s`) | `ms/st` | `acc%` (`acc/st`) | Python / ES / **Math** |
+|---|---|---:|---:|---:|---|
+| **`Q5_K_M` `n4_p025` ★** | `temp=0.0` (`block` / `greedy`) | **`22.10`** (`22.02`) | `159.4 ms` | `65.0%` (`2.51`) | `22.05` / `20.01` / **`24.75 t/s`** (`3.38×` vs base!) |
+| `Q5_K_M` `n5_p035` / `n6_p025` | `temp=0.0` | `20.56` / `20.19` | `165.2` / `182.9 ms` | `59.3%` / `50.7%` | `+23.3%` / `+32.5%` vs pre-Patch 03 |
+| `Q8_0` `n3_p025` / `n5_p025` | `temp=0.0` | **`17.42`** / `16.22` | `183.7` / `206.7 ms` | `74.0%` / `50.4%` | `n5_p025` Math hits **`19.92 t/s`** (`+12.5%` vs `n3`) |
+| `Q5_K_M` `n4_p025` `greedy` *(before)* | `temp=0.6, top_p=0.95` | `14.91` | `159.5 ms` | `39.0%` (`1.37`) | `19.67` / `11.71` / `15.40` |
+| **`Q5_K_M` `n4_p025` `block` ★** *(lossless)* | `temp=0.6, top_p=0.95` | **`16.20`** (**`+8.7%`**) | `160.7 ms` | `44.0%` (`1.59`) | `18.25` / `12.76` / **`19.23 t/s`** (**`+24.9%`**) |
+| `Q5_K_M` `n3_p040` `greedy` → `block` → **`keyed`** | `temp=0.6, top_p=0.95` | `15.31` → `15.76` → **`16.87`** (**`+10.2%`**) | `142.1–143.7 ms` | `50.9%` → `55.0%` → `57.7%` | `keyed` Math **`18.87 t/s`** (`+30.3%`) |
 
 ---
 
@@ -92,6 +112,7 @@ Phase 10 eliminates every one of these bottlenecks in two verified, **100% bit-e
 - `patches/01_ergo_vulkan_wave1_output_split_mxfp4_rmsnorm_2pass.diff` — Isolated Wave 1 patch (`14` files, `+666/-58`: `output.weight` GPU row-split, `MXFP4 NO_SHMEM_LUT`, `RMS_NORM_MUL_RESID_MUL_ADD` + `x_reg[16]`, 2-pass `MOE_POST_NORM_COMBINE`).
 - `patches/02_ergo_vulkan_wave2_mmid_grouped_router_relusqr_ffn_fuse.diff` — Isolated Wave 2 patch (`7` files, `+958/-43`: `mul_mat_vecq_id_grouped.comp` + `W32/R8`, `F16` router `128×128` + `split_k=4`, `RELU_SQR_MMV`/`MMID_VEC`, bit-exact 7-op `ffn_post_norm_fuse.comp`).
 - `patches/ergo_vulkan_wave1_wave2_full.diff` — Combined Wave 1 + Wave 2 patch (`17` files, `+1,623/-100`, verified bit-exact via `git apply --reverse --check`).
+- `patches/03_ergo_vulkan_amdvlk_rm_int_n_and_dspark_block_sampling.diff` — Incremental Patch 03 (`2` files: Windows AMDVLK `rm_int_n` `n = 5..8` fix in `ggml-vulkan.cpp` + lossless `block`/`keyed` sampling with `top_k=32` GPU backend sampler for `draft-dspark` in `common/speculative.cpp`).
 - `sweep_dspark_quants.py` — Reproducible `llama-bench` (`pp4..pp9`, `pp512`, `pp2048 -ub 2048`, `tg16`, `d=4096`) and 36-config `Ergo-DSpark` sweep harness across `Q8_0`, `Q5_K_M`, and `Q4_K_M`.
 
 ---
@@ -100,8 +121,9 @@ Phase 10 eliminates every one of these bottlenecks in two verified, **100% bit-e
 
 ### 1. Apply the Wave 1 + Wave 2 Vulkan patches (on top of Phase 9's DSpark fix) and rebuild
 ```bash
-# Apply combined Wave 1 + Wave 2 patch (or apply 01_... then 02_... sequentially)
+# Apply combined Wave 1 + Wave 2 patch + Patch 03 (AMDVLK rm_int_n + DSpark block sampling)
 git -C /path/to/llama.cpp apply /path/to/patches/ergo_vulkan_wave1_wave2_full.diff
+git -C /path/to/llama.cpp apply /path/to/patches/03_ergo_vulkan_amdvlk_rm_int_n_and_dspark_block_sampling.diff
 
 cmake --build /path/to/llama.cpp/build --config Release \
   --target ggml-vulkan llama llama-server llama-bench llama-perplexity test-backend-ops
@@ -135,12 +157,13 @@ python -u sweep_dspark_quants.py \
 
 ### 4. Production Server Recipes (`21.64 t/s` `Q5_K_M`, `17.74 t/s` `Q8_0`, `21.36 t/s` `Q4_K_M`)
 ```bash
-# Recommended general-purpose Pareto optimum (21.64 t/s avg, 22.60 t/s thinking, 351 t/s prefill, 88.8 GiB VRAM)
+# Recommended general-purpose Pareto optimum (22.10 t/s greedy / 24.75 t/s Math / 16.20 t/s @ T=0.6 lossless block, 351 t/s prefill, 88.8 GiB VRAM)
 /path/to/llama.cpp/build/bin/llama-server \
   -m Ergo-158B-A27.5B-SlimMoE-v4.1-MXFP4_MOE-Q5_K_M.gguf \
   -md ergo-158b-slim-moe-v4.1-gold/Ergo-DSpark-F16-safe-Q4_K_M.gguf \
   -ngl 99 -ngld 99 -fa on -c 8192 -b 2048 -ub 2048 -np 1 --jinja \
-  --spec-type draft-dspark --spec-draft-n-max 3 --spec-draft-n-min 1 --spec-draft-p-min 0.40
+  --spec-type draft-dspark --spec-draft-n-max 4 --spec-draft-n-min 1 --spec-draft-p-min 0.25 \
+  --spec-draft-sampling block
 
 # Maximum dense fidelity & ~400 t/s prefill (17.74 t/s avg, 399.6 t/s pp2048, 93.9 GiB VRAM)
 /path/to/llama.cpp/build/bin/llama-server \

@@ -1,0 +1,197 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3402,9 +3402,28 @@
+         rm_stdq = 2;
+         rm_stdq_int = 2;
+     }
+-    // RDNA3: above four columns, static 4 rows for all types bench faster than the default
++    // RDNA3: above four columns, static 4 rows benches faster on Linux RADV,
++    // while on Windows AMDVLK (eAmdProprietary) 4 rows at n=5..8 spills VGPRs on Q5_K/Q8_0
++    // (Muse-Spark 158B Q5_K_M: pp5 25.6->35.0, pp6 29.3->40.5, pp7 32.2->43.9, pp8 31.3->43.9 t/s).
+     const bool is_rdna3 = device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA3;
+-    auto const &rm_int_n = [&](uint32_t rows, uint32_t i) { return (is_rdna3 && i >= 4) ? 4u : rows; };
++    const bool is_amdvlk_rdna3 = is_rdna3 && device->driver_id == vk::DriverId::eAmdProprietary && ggml_vk_amd_mmv_opt_enabled();
++    const uint32_t rdna3_n58_rows_override = [&]() -> uint32_t {
++        const char * e = getenv("GGML_VK_MMVQ_N58_ROWS");
++        return (e != nullptr && atoi(e) > 0) ? (uint32_t) atoi(e) : 0u;
++    }();
++    auto const &rm_int_n = [&](uint32_t rows, uint32_t i) -> uint32_t {
++        if (is_rdna3 && i >= 4) {
++            if (rdna3_n58_rows_override > 0u) {
++                return rdna3_n58_rows_override;
++            }
++            if (is_amdvlk_rdna3) {
++                // n=5 (i=4) and n=8 (i=7) peak at 1 row; n=6,7 (i=5,6) peak at 2 rows on AMDVLK.
++                return (i == 5 || i == 6) ? 2u : 1u;
++            }
++            return 4u;
++        }
++        return rows;
++    };
+     // Strix Halo / AMDVLK: 4 rows per WG on wave32 (k < 512) at n >= 2 halves
+     // init_iq_shmem barriers and speeds up 97x m=10240 k=320 (2.44 -> 2.25 ms);
+     // keep 2 rows on wave64 (k >= 512) for higher occupancy.
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1403,7 +1403,7 @@
+         if (this->params.backend_sampling && !is_dflash2) {
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
++                llama_sampler_chain_add(chain, llama_sampler_init_top_k(is_dspark ? 32 : 10));
+ 
+                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
+                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
+@@ -1821,28 +1821,119 @@
+                 const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+                 // bonus-anchor drafts read the mask positions only, like DFlash
+                 const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+-                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+-                    const int32_t idx = beg + i;
+-
+-                    if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+-                        break;
++                const bool use_dspark_block = dp.block_verify && dp.temp > 0.0f;
++                const bool use_dspark_keyed = !use_dspark_block && dp.keyed && dp.temp > 0.0f;
++                if (use_dspark_block || use_dspark_keyed) {
++                    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
++                    const int k_top_cpu = std::min<int>(n_vocab, 32);
++                    const double inv_temp   = 1.0 / (double) dp.temp;
++                    const double keyed_w    = use_dspark_keyed ? spec_keyed_noise_weight(0.7) : 0.0;
++                    const int64_t keyed_pos0 = dp.keyed_pos >= 0 ? dp.keyed_pos : (int64_t) dp.pos0 + 1;
++
++                    llama_token top_id[common_speculative_proposal::k_max_candidates];
++                    float       top_l [common_speculative_proposal::k_max_candidates];
++
++                    for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
++                        const int32_t j   = i - i_draft_beg;
++                        const int32_t idx = beg + i;
++
++                        if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
++                            break;
++                        }
++
++                        const float       * cand_logits = llama_get_sampled_logits_ith(ctx_dft, idx);
++                        const llama_token * cand_ids    = llama_get_sampled_candidates_ith(ctx_dft, idx);
++                        size_t              n_cand      = (size_t) llama_get_sampled_logits_count_ith(ctx_dft, idx);
++
++                        if (cand_logits == nullptr || cand_ids == nullptr || n_cand == 0) {
++                            const float * logits = llama_get_logits_ith(ctx_dft, idx);
++                            if (logits == nullptr || k_top_cpu <= 0) {
++                                break;
++                            }
++                            for (int k = 0; k < k_top_cpu; ++k) {
++                                top_id[k] = -1;
++                                top_l [k] = -INFINITY;
++                            }
++                            int   min_idx = 0;
++                            float min_l   = -INFINITY;
++                            for (int t = 0; t < n_vocab; ++t) {
++                                const float l = logits[t];
++                                if (l > min_l) {
++                                    top_l [min_idx] = l;
++                                    top_id[min_idx] = t;
++                                    min_idx = 0;
++                                    min_l   = top_l[0];
++                                    for (int k = 1; k < k_top_cpu; ++k) {
++                                        if (top_l[k] < min_l) {
++                                            min_l   = top_l[k];
++                                            min_idx = k;
++                                        }
++                                    }
++                                }
++                            }
++                            cand_ids    = top_id;
++                            cand_logits = top_l;
++                            n_cand      = (size_t) k_top_cpu;
++                        }
++
++                        llama_token id = LLAMA_TOKEN_NULL;
++                        if (use_dspark_block) {
++                            common_speculative_proposal prop_cur = common_speculative_sample_proposal(
++                                    cand_ids, cand_logits, n_cand,
++                                    dp.temp, dp.top_k, dp.top_p, dp.min_p,
++                                    dp.seed, (int64_t) dp.pos0 + 1 + j);
++                            id = prop_cur.token;
++                            if (id == LLAMA_TOKEN_NULL) {
++                                break;
++                            }
++                            result.push_back(id);
++                            if (dp.proposals) {
++                                dp.proposals->push_back(prop_cur);
++                            }
++                        } else {
++                            const int64_t gpos = keyed_pos0 + j;
++                            double best_s = -INFINITY;
++                            for (size_t k = 0; k < n_cand; ++k) {
++                                if (cand_ids[k] < 0 || !std::isfinite(cand_logits[k])) {
++                                    continue;
++                                }
++                                const double s = (double) cand_logits[k] * inv_temp +
++                                    keyed_w * llama_sampler_dist_keyed_gumbel(dp.seed, gpos, cand_ids[k]);
++                                if (s > best_s || (s == best_s && cand_ids[k] < id)) {
++                                    best_s = s;
++                                    id     = cand_ids[k];
++                                }
++                            }
++                            if (id == LLAMA_TOKEN_NULL) {
++                                break;
++                            }
++                            result.push_back(id);
++                        }
+                     }
+-
+-                    common_sampler_sample(smpl, ctx_dft, idx, true);
+-
+-                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+-
+-                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+-                        LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+-                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+-                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                } else {
++                    for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
++                        const int32_t idx = beg + i;
++
++                        if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
++                            break;
++                        }
++
++                        common_sampler_sample(smpl, ctx_dft, idx, true);
++
++                        const auto * cur_p = common_sampler_get_candidates(smpl, true);
++
++                        for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
++                            LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
++                                    seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
++                                    common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                        }
++
++                        const llama_token id = cur_p->data[0].id;
++
++                        common_sampler_accept(smpl, id, true);
++
++                        result.push_back(id);
+                     }
+-
+-                    const llama_token id = cur_p->data[0].id;
+-
+-                    common_sampler_accept(smpl, id, true);
+-
+-                    result.push_back(id);
+                 }
+             } else {
+                 // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
+@@ -1871,7 +1962,9 @@
+ 
+             if (result.size() < (size_t) params.n_min) {
+                 result.clear();
+-            }
++                if (dp.proposals) {
++                    dp.proposals->clear();
++                }
+             }
+         }
+     }
